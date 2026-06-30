@@ -3,14 +3,102 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import concurrent.futures
-from tqdm import tqdm
-import threading
 from datetime import datetime
-from react_agent import MultiTurnReactAgent
-import time
 import math
+from pathlib import Path
+import threading
+import time
 
-if __name__ == "__main__":
+from dotenv import load_dotenv
+from tqdm import tqdm
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = REPO_ROOT / ".env"
+
+
+def load_repo_environment() -> Path:
+    load_dotenv(ENV_FILE)
+    return ENV_FILE
+
+
+def dataset_output_name(dataset_path: str) -> str:
+    dataset_filename = os.path.basename(dataset_path.replace("\\", "/").rstrip("/"))
+    dataset_name, _ = os.path.splitext(dataset_filename)
+    return dataset_name or dataset_filename or "dataset"
+
+
+def build_dataset_output_dir(output_base: str, model: str, dataset_path: str) -> str:
+    model_name = os.path.basename(model.rstrip("/\\")) or "model"
+    return os.path.join(output_base, f"{model_name}_sglang", dataset_output_name(dataset_path))
+
+
+def extract_question(item: dict) -> str:
+    question = (item.get("question") or "").strip()
+    if question:
+        return question
+
+    for message in item.get("messages") or []:
+        if message.get("role") != "user":
+            continue
+
+        content = (message.get("content") or "").strip()
+        if not content:
+            continue
+        if "User:" in content:
+            return content.split("User:", 1)[1].strip()
+        return content
+
+    return ""
+
+
+def extract_prediction(result: dict) -> str:
+    prediction = result.get("prediction")
+    if isinstance(prediction, str) and prediction.strip():
+        return prediction.strip()
+
+    bundle = result.get("report_bundle") or {}
+    primary_report_type = bundle.get("primary_report_type")
+    reports = bundle.get("reports") or []
+    primary_bodies = [
+        (report.get("body_markdown") or "").strip()
+        for report in reports
+        if report.get("type") == primary_report_type and (report.get("body_markdown") or "").strip()
+    ]
+    if len(primary_bodies) == 1:
+        return primary_bodies[0]
+
+    answer = result.get("answer")
+    if isinstance(answer, str) and answer.strip():
+        return answer.strip()
+
+    return ""
+
+
+def normalize_batch_result(result: dict, item: dict, rollout_idx: int) -> dict:
+    question = extract_question(item)
+    normalized = dict(result or {})
+    prediction = extract_prediction(normalized)
+    messages = normalized.get("messages")
+    if not messages:
+        messages = [{"role": "user", "content": question}] if question else []
+
+    normalized["question"] = question
+    normalized["answer"] = item.get("answer", "")
+    normalized["messages"] = messages
+    normalized["prediction"] = prediction
+    normalized.setdefault("termination", "unknown")
+    normalized["rollout_idx"] = rollout_idx
+    normalized["rollout_id"] = rollout_idx
+    return normalized
+
+
+def main() -> None:
+    load_repo_environment()
+
+    # Load the agent after .env so import-time API config is populated.
+    from .react_agent import MultiTurnReactAgent
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, default="")
     parser.add_argument("--output", type=str, default="")
@@ -35,10 +123,8 @@ if __name__ == "__main__":
         print(f"Error: worker_split ({worker_split}) must be between 1 and total_splits ({total_splits})")
         exit(1)
 
-    model_name = os.path.basename(model.rstrip('/'))
-
-    model_dir = os.path.join(output_base, f"{model_name}_sglang")
-    dataset_dir = os.path.join(model_dir, args.dataset)
+    model_name = os.path.basename(model.rstrip('/\\')) or "model"
+    dataset_dir = build_dataset_output_dir(output_base, model, args.dataset)
 
     os.makedirs(dataset_dir, exist_ok=True)
 
@@ -113,14 +199,9 @@ if __name__ == "__main__":
     for rollout_idx in range(1, roll_out_count + 1):
         processed_queries = processed_queries_per_rollout[rollout_idx]
         for item in items:
-            question = item.get("question", "").strip()
-            if question == "":
-                try:
-                    user_msg = item["messages"][1]["content"]
-                    question = user_msg.split("User:")[1].strip() if "User:" in user_msg else user_msg
-                    item["question"] = question
-                except Exception as e:
-                    print(f"Extract question from user message failed: {e}")
+            question = extract_question(item)
+            if question:
+                item["question"] = question
             if not question:
                 print(f"Warning: Skipping item with empty question: {item}")
                 continue
@@ -173,38 +254,38 @@ if __name__ == "__main__":
                 rollout_idx = task_info["rollout_idx"]
                 output_file = output_files[rollout_idx]
                 try:
-                    result = future.result()
+                    result = normalize_batch_result(future.result(), task_info["item"], rollout_idx)
                     with write_locks[rollout_idx]:
                         with open(output_file, "a", encoding="utf-8") as f:
                             f.write(json.dumps(result, ensure_ascii=False) + "\n")
                 except concurrent.futures.TimeoutError:
-                    question = task_info["item"].get("question", "")
+                    question = extract_question(task_info["item"])
                     print(f'Timeout (>1800s): "{question}" (Rollout {rollout_idx})')
                     future.cancel()
-                    error_result = {
-                        "question": question,
-                        "answer": task_info["item"].get("answer", ""),
-                        "rollout_idx": rollout_idx,
-                        "rollout_id": rollout_idx,
-                        "error": "Timeout (>1800s)",
-                        "messages": [],
-                        "prediction": "[Failed]"
-                    }
+                    error_result = normalize_batch_result(
+                        {
+                            "error": "Timeout (>1800s)",
+                            "prediction": "[Failed]",
+                            "termination": "timeout",
+                        },
+                        task_info["item"],
+                        rollout_idx,
+                    )
                     with write_locks[rollout_idx]:
                         with open(output_file, "a", encoding="utf-8") as f:
                             f.write(json.dumps(error_result, ensure_ascii=False) + "\n")
                 except Exception as exc:
-                    question = task_info["item"].get("question", "")
+                    question = extract_question(task_info["item"])
                     print(f'Task for question "{question}" (Rollout {rollout_idx}) generated an exception: {exc}')
-                    error_result = {
-                        "question": question,
-                        "answer": task_info["item"].get("answer", ""),
-                        "rollout_idx": rollout_idx,
-                        "rollout_id": rollout_idx,
-                        "error": f"Future resolution failed: {exc}",
-                        "messages": [],
-                        "prediction": "[Failed]",
-                    }
+                    error_result = normalize_batch_result(
+                        {
+                            "error": f"Future resolution failed: {exc}",
+                            "prediction": "[Failed]",
+                            "termination": "error",
+                        },
+                        task_info["item"],
+                        rollout_idx,
+                    )
                     print("===============================")
                     print(error_result)
                     print("===============================")
@@ -215,3 +296,7 @@ if __name__ == "__main__":
         print("\nAll tasks completed!")
 
     print(f"\nAll {roll_out_count} rollouts completed!")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,14 +1,15 @@
 # =============================================================================
 # Cloud Inference Script for DeepResearch (PowerShell)
-# This script runs inference using cloud APIs (OpenRouter, OpenAI, etc.)
-# No local vLLM servers required
+# Supported runtime: API-only via OpenAI-compatible endpoints.
+# Local model serving is deprecated and unsupported.
 # =============================================================================
 
 $ErrorActionPreference = "Stop"
 
 # Load environment variables from .env file
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$EnvFile = Join-Path (Split-Path -Parent $ScriptDir) ".env"
+$RepoRoot = Split-Path -Parent $ScriptDir
+$EnvFile = Join-Path $RepoRoot ".env"
 
 if (-not (Test-Path $EnvFile)) {
     Write-Host "Error: .env file not found at $EnvFile" -ForegroundColor Red
@@ -79,9 +80,9 @@ Write-Host "  Temperature: $Temperature"
 Write-Host "  Rollout Count: $RolloutCount"
 Write-Host "========================================"
 
-Set-Location $ScriptDir
+Set-Location $RepoRoot
 
-python -u run_multi_react.py `
+python -u -m inference.run_multi_react `
     --dataset "$Dataset" `
     --output "$OutputPath" `
     --max_workers $MaxWorkers `

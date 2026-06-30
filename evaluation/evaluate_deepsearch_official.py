@@ -10,7 +10,10 @@ import concurrent
 from tqdm import tqdm 
 from transformers import AutoTokenizer 
 import re 
-from prompt import * 
+try:
+    from .prompt import *
+except ImportError:
+    from prompt import *
 import traceback
 import tiktoken
 import time
@@ -21,6 +24,60 @@ os.environ["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY","")
 os.environ['OPENAI_API_BASE'] = os.getenv("OPENAI_API_BASE","") 
 API_KEY= os.getenv("API_KEY","")
 BASE_URL=os.getenv("BASE_URL","")
+
+
+def get_messages(item):
+    messages = item.get("messages")
+    return messages if isinstance(messages, list) else []
+
+
+def get_message_content(message):
+    content = message.get("content", "")
+    return content if isinstance(content, str) else str(content)
+
+
+def get_primary_report_text(item):
+    bundle = item.get("report_bundle") or {}
+    primary_report_type = bundle.get("primary_report_type")
+    reports = bundle.get("reports") or []
+
+    primary_bodies = [
+        (report.get("body_markdown") or "").strip()
+        for report in reports
+        if report.get("type") == primary_report_type and (report.get("body_markdown") or "").strip()
+    ]
+    if len(primary_bodies) == 1:
+        return primary_bodies[0]
+
+    return ""
+
+
+def get_prediction_text(item):
+    prediction = item.get("prediction")
+    if isinstance(prediction, str) and prediction.strip():
+        return prediction.strip()
+
+    primary_report_text = get_primary_report_text(item)
+    if primary_report_text:
+        return primary_report_text
+
+    return ""
+
+
+def get_question_text(item):
+    question = item.get("question")
+    if isinstance(question, str) and question.strip():
+        return question.strip()
+
+    for message in get_messages(item):
+        if message.get("role") != "user":
+            continue
+
+        content = get_message_content(message).strip()
+        if content:
+            return content
+
+    return ""
 
 def get_client():
     if not hasattr(thread_local, 'client'):
@@ -76,9 +133,9 @@ def is_correct_judgement(judgement):
 def call_llm_judge(item): 
     global judge_prompt, dataset, judge_model
     
-    question = item["question"]
+    question = get_question_text(item)
     correct_answer = item["answer"]
-    response = item["prediction"].strip()
+    response = get_prediction_text(item)
     prompt = judge_prompt.format(question=question, correct_answer=correct_answer, response=response)
     
     for attempt in range(100):
@@ -155,11 +212,11 @@ def get_termination_value(item):
     if "termination" in item:
         return item["termination"]
     
-    messages = item.get("messages", [])
+    messages = get_messages(item)
     if not messages:
         return "unknown"
     
-    last_message = messages[-1]["content"] if messages else ""
+    last_message = get_message_content(messages[-1]) if messages else ""
     
     
     if "max_turns_reached" in last_message.lower():
@@ -228,13 +285,17 @@ def single_round_statistics(input_file):
         tokenizer = tiktoken.encoding_for_model("gpt-4o")
     
     for item in contents:
-        messages = item["messages"]
-        final_msg = messages[-1]["content"] if len(messages) else ""
+        messages = get_messages(item)
+        final_msg = get_message_content(messages[-1]) if messages else ""
+        prediction_text = get_prediction_text(item)
         
         
         if "<answer>" not in final_msg or "</answer>" not in final_msg: 
-            num_invalid += 1 
-            answer_length = 0 
+            if prediction_text:
+                answer_length = len(prediction_text)
+            else:
+                num_invalid += 1 
+                answer_length = 0 
         else:
             answer_length = len(final_msg.split("<answer>")[1].split("</answer>")[0].strip())
         
@@ -246,7 +307,7 @@ def single_round_statistics(input_file):
         
         for msg in messages:
             if msg['role'] == 'assistant':
-                content = msg['content']
+                content = get_message_content(msg)
                 
                 
                 remaining_content = content
@@ -301,7 +362,8 @@ def single_round_statistics(input_file):
         termination_counts[termination] = termination_counts.get(termination, 0) + 1
 
         try:
-            if len(tokenizer.encode("".join([msg["content"] for msg in messages]))) > 30000:
+            full_text = "".join(get_message_content(msg) for msg in messages) or prediction_text
+            if len(tokenizer.encode(full_text)) > 30000:
                 num_extra += 1  
         except:
             pass
@@ -343,22 +405,18 @@ def calculate_enhanced_statistics(round_results, round_items):
         for result in results:
             if not is_correct_judgement(result["judgement"]):
                 continue
-            try:
-                matching_item = [item for item in items if item['messages'][1]['content'] == result['question']]
-            except:
-                items = [item for item in items if len(item['messages'])>0]
-                matching_item = [item for item in items if item['messages'][1]['content'] == result['question']]
+            matching_item = [item for item in items if get_question_text(item) == result['question']]
             if not matching_item:
                 continue
             item = matching_item[0]
             
-            messages = item["messages"]
+            messages = get_messages(item)
             num_tool_use = 0
             question_assistant_tokens = 0
             
             for msg in messages:
                 if msg['role'] == 'assistant':
-                    content = msg['content']
+                    content = get_message_content(msg)
 
                     think_content = content.split('<think>')[-1].split('</think>')[0]
 

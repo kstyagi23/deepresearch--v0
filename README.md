@@ -25,7 +25,7 @@
 👏 Welcome to try Tongyi DeepResearch via our **[<img src="./assets/tongyi.png" width="14px" style="display:inline;"> Modelscope online demo](https://www.modelscope.cn/studios/jialongwu/Tongyi-DeepResearch)** or **[🤗 Huggingface online demo](https://huggingface.co/spaces/Alibaba-NLP/Tongyi-DeepResearch)** or <img src="./WebAgent/assets/aliyun.png" width="14px" style="display:inline;"> **[bailian service](https://bailian.console.aliyun.com/?spm=a2ty02.31808181.d_app-market.1.6c4974a1tFmoFc&tab=app#/app/app-market/deep-search/)**!
 
 > [!NOTE]
-> This demo is for quick exploration only. Response times may vary or fail intermittently due to model latency and tool QPS limits. For a stable experience we recommend local deployment; for a production-ready service, visit <img src="./WebAgent/assets/aliyun.png" width="14px" style="display:inline;"> [bailian](https://bailian.console.aliyun.com/?spm=a2ty02.31808181.d_app-market.1.6c4974a1tFmoFc&tab=app#/app/app-market/deep-search/) and follow the guided setup.
+> This repository is maintained as an API-only runtime. Configure OpenAI-compatible endpoints in `.env` and run the supported package entrypoints from the repository root. Local model serving and local runner workflows remain in the tree for historical reference only and are deprecated.
 
 # Introduction
 
@@ -68,7 +68,7 @@ You can directly download the model by following the links below.
 
 ## Quick Start
 
-This guide provides instructions for setting up the environment and running inference scripts located in the [inference](./inference/) folder.
+DeepResearch in this repository now assumes an API-only runtime. Configure OpenAI-compatible endpoints in `.env`, then run the service or batch entrypoints from the repository root. Local model serving is deprecated and unsupported.
 
 ### 1. Environment Setup
 
@@ -87,6 +87,7 @@ Install the required dependencies:
 
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 ### 3. Environment Configuration and Prepare Evaluation Data
@@ -104,14 +105,17 @@ Edit the `.env` file and provide your actual API keys and configuration values:
 
 - **TAVILY_API_KEY**: Get your key from [Tavily](https://tavily.com/) for web search and academic search
 - **JINA_API_KEYS**: Get your key from [Jina.ai](https://jina.ai/) for web page reading
-- **API_KEY/API_BASE**: OpenAI-compatible API for page summarization from [OpenAI](https://platform.openai.com/)
+- **MAIN_MODEL_BASE_URL / MAIN_MODEL_API_KEY / MAIN_MODEL_NAME**: OpenAI-compatible API settings for the primary reasoning model
+- **API_KEY / API_BASE / SUMMARY_MODEL_NAME**: OpenAI-compatible API for page summarization from [OpenAI](https://platform.openai.com/) or another compatible provider
 - **DASHSCOPE_API_KEY**: Get your key from [Dashscope](https://dashscope.aliyun.com/) for file parsing
 - **SANDBOX_FUSION_ENDPOINT**: Python interpreter sandbox endpoints (see [SandboxFusion](https://github.com/bytedance/SandboxFusion))
-- **MODEL_PATH**: Path to your model weights
-- **DATASET**: Name of your evaluation dataset
-- **OUTPUT_PATH**: Directory for saving results
+- **TOKENIZER**: HuggingFace tokenizer ID used for token counting
+- **DATASET**: Path to a JSON or JSONL input file for batch inference
+- **OUTPUT_PATH**: Directory for saving batch results
 
 > **Note**: The `.env` file is gitignored, so your secrets will not be committed to the repository.
+>
+> **Supported runtime**: API-only. Local model serving scripts remain for reference but are not part of the supported workflow.
 
 #### Prepare Evaluation Data
 
@@ -158,33 +162,130 @@ project_root/
 │       └── data.xlsx
 ```
 
-### 4. Configure the Inference Script
+### 4. Run the Supported Entry Points
 
-- Open `run_react_infer.sh` and modify the following variables as instructed in the comments:
-  - `MODEL_PATH` - path to the local or remote model weights.
-  - `DATASET` - full path to your evaluation file, e.g. `eval_data/my_questions.jsonl` or `/path/to/my_questions.json`.
-  - `OUTPUT_PATH` - path for saving the prediction results, e.g. `./outputs`.
-- Depending on the tools you enable (retrieval, calculator, web search, etc.), provide the required `API_KEY`, `BASE_URL`, or other credentials. Each key is explained inline in the bash script.
-
-### 5. Run the Inference Script
+Start the API server:
 
 ```bash
-bash run_react_infer.sh
+python -m inference.api_server
 ```
+
+By default the API server listens on `http://localhost:12123`.
+
+Run batch inference:
+
+```bash
+bash inference/run_cloud_infer.sh
+```
+
+On Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File inference/run_cloud_infer.ps1
+```
+
+The cloud wrapper scripts now execute `python -m inference.run_multi_react` under the hood.
 
 ---
 
-With these steps, you can fully prepare the environment, configure the dataset, and run the model. For more details, consult the inline comments in each script or open an issue.
+With these steps, you can prepare the environment, configure the dataset, and run the supported API-only workflow. For more details, consult the docs in [inference](./inference/) or open an issue.
 
-### 6. You can use OpenRouter's API to call our model
+### 5. Sync Response Bundles
+
+`POST /api/v1/research/sync` returns the legacy plain-text fields and the richer bundle fields together.
+
+- `prediction` stays as the backward-compatible plain-text answer used by existing batch evaluators.
+- `report_bundle.primary_report_type` identifies which report should be treated as the canonical answer.
+- `report_bundle.reports` contains the bundled reports generated for the query. Simple questions usually return `primary_analyst` and `executive_brief`; more complex or decision-oriented questions may also include `research_dossier`, `source_appendix`, and `action_memo`.
+- The bundle is currently route-aware, but not yet report-specialized: each emitted report section reuses the same answer text for `body_markdown`, and `summary` is just an excerpt of that answer.
+- `source_index` provides the normalized source list referenced by `source_ids` in each bundled report.
+- `confidence` is a coarse run-level confidence signal derived from the extracted evidence ledger.
+
+Example request:
+
+```bash
+curl -X POST http://localhost:12123/api/v1/research/sync \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is DeepResearch?"
+      }
+    ]
+  }'
+```
+
+Example response:
+
+```json
+{
+  "question": "What is DeepResearch?",
+  "answer": "DeepResearch is an API-driven research agent.",
+  "prediction": "DeepResearch is an API-driven research agent.",
+  "termination": "completed",
+  "rounds": 2,
+  "error": null,
+  "report_bundle": {
+    "primary_report_type": "primary_analyst",
+    "reports": [
+      {
+        "type": "primary_analyst",
+        "title": "Primary Analyst",
+        "summary": "DeepResearch is an API-driven research agent.",
+        "body_markdown": "DeepResearch is an API-driven research agent.",
+        "source_ids": ["src_1"]
+      },
+      {
+        "type": "executive_brief",
+        "title": "Executive Brief",
+        "summary": "DeepResearch is an API-driven research agent.",
+        "body_markdown": "DeepResearch is an API-driven research agent.",
+        "source_ids": ["src_1"]
+      }
+    ]
+  },
+  "source_index": [
+    {
+      "source_id": "src_1",
+      "title": "Example source",
+      "locator": "https://example.com/deepresearch",
+      "source_type": "web"
+    }
+  ],
+  "confidence": "moderate"
+}
+```
+
+This example uses a simple query, so the bundle contains the current two-report shape. More complex queries may add more report types, but those additional sections still reuse the same answer-derived text today.
+
+### 6. Streaming Bundle Events
+
+`POST /api/v1/research` still streams newline-delimited JSON, but the stream now ends with a machine-readable `bundle_completed` event whenever a report bundle is available.
+
+Example event sequence for a simple query:
+
+```json
+{"type":"text","text":"[Status] Starting research..."}
+{"type":"tool","tool":"search","args":{"query":["What is DeepResearch?"]}}
+{"type":"text","text":"[Tool Result] Found product overview material."}
+{"type":"text","text":"DeepResearch is an API-driven research agent.","is_answer":true}
+{"type":"bundle_completed","prediction":"DeepResearch is an API-driven research agent.","termination":"completed","report_bundle":{"primary_report_type":"primary_analyst","reports":[{"type":"primary_analyst","title":"Primary Analyst","summary":"DeepResearch is an API-driven research agent.","body_markdown":"DeepResearch is an API-driven research agent.","source_ids":["src_1"]},{"type":"executive_brief","title":"Executive Brief","summary":"DeepResearch is an API-driven research agent.","body_markdown":"DeepResearch is an API-driven research agent.","source_ids":["src_1"]}]},"source_index":[{"source_id":"src_1","title":"Example source","locator":"https://example.com/deepresearch","source_type":"web"}],"confidence":"moderate","is_final":true}
+```
+
+The final answer is still emitted as a text event with `is_answer: true`; `bundle_completed` adds the structured bundle payload for downstream clients and now carries `termination` plus `is_final: true` for machine-readable completion handling. For more complex queries, the `reports` array can contain more entries, but their bodies are still answer-derived rather than independently synthesized today.
+
+### 7. You can use OpenRouter's API to call our model
 
 Tongyi-DeepResearch-30B-A3B is now available at [OpenRouter](https://openrouter.ai/alibaba/tongyi-deepresearch-30b-a3b). You can run the inference without any GPUs.
 
-You need to modify the following in the file [inference/react_agent.py](https://github.com/Alibaba-NLP/DeepResearch/blob/main/inference/react_agent.py):
+Set the following values in `.env` instead of modifying source files:
 
-- In the call_server function: Set the API key and URL to your OpenRouter account’s API and URL.
-- Change the model name to alibaba/tongyi-deepresearch-30b-a3b.
-- Adjust the content concatenation way as described in the comments on lines **88–90.**
+- `MAIN_MODEL_BASE_URL=https://openrouter.ai/api/v1`
+- `MAIN_MODEL_API_KEY=<your OpenRouter key>`
+- `MAIN_MODEL_NAME=alibaba/tongyi-deepresearch-30b-a3b`
+
+Then run `python -m inference.api_server` or `bash inference/run_cloud_infer.sh`.
 
 ## Benchmark Evaluation
 

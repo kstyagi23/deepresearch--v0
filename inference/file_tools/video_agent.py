@@ -29,7 +29,7 @@ from qwen_agent.settings import DEFAULT_WORKSPACE, DEFAULT_MAX_INPUT_TOKENS
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.dirname(current_dir))  
 
-from file_tools.video_analysis import VideoAnalysis
+from .video_analysis import VideoAnalysis
 
 
 async def video_analysis(params, **kwargs):

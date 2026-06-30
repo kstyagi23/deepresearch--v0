@@ -7,7 +7,7 @@ import os
 import json
 import json5
 import asyncio
-from typing import Optional, List
+from typing import Any, Optional, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 # Load environment from parent directory
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-from research_agent import ResearchAgent, ResearchConfig, ResearchEvent
+from .research_agent import ResearchAgent, ResearchConfig, ResearchEvent
 
 
 # === Request/Response Models ===
@@ -38,9 +38,13 @@ class ResearchRequest(BaseModel):
 class ResearchResponse(BaseModel):
     question: str
     answer: Optional[str]
+    prediction: Optional[str] = None
     termination: str
     rounds: Optional[int] = None
     error: Optional[str] = None
+    report_bundle: Optional[dict[str, Any]] = None
+    source_index: Optional[list[dict[str, Any]]] = None
+    confidence: Optional[str] = None
 
 
 # === Application Setup ===
@@ -48,11 +52,11 @@ class ResearchResponse(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    print("🚀 DeepResearch API Server starting...")
+    print("DeepResearch API Server starting...")
     print(f"   Model: {os.getenv('MAIN_MODEL_NAME', 'not set')}")
     print(f"   Base URL: {os.getenv('MAIN_MODEL_BASE_URL', 'not set')}")
     yield
-    print("👋 DeepResearch API Server shutting down...")
+    print("DeepResearch API Server shutting down...")
 
 
 app = FastAPI(
@@ -127,7 +131,7 @@ def format_stream_event(event: ResearchEvent) -> dict:
             "type": "text",
             "text": event.content
         }
-    
+
     elif event.type == "answer":
         return {
             "type": "text",
@@ -153,6 +157,14 @@ def format_stream_event(event: ResearchEvent) -> dict:
             "type": "text",
             "text": event.content
         }
+
+
+def _next_stream_item(generator):
+    """Advance a sync generator without letting StopIteration cross thread boundaries."""
+    try:
+        return True, next(generator)
+    except StopIteration as stop:
+        return False, stop.value
 
 
 # === Endpoints ===
@@ -196,24 +208,45 @@ async def research(request: ResearchRequest):
     async def generate():
         try:
             gen = agent.research_stream(question)
-            try:
-                while True:
-                    # Run the blocking next() call in a thread pool to avoid blocking the event loop
-                    event = await asyncio.to_thread(next, gen)
+            answer_emitted = False
+            while True:
+                # Run the blocking generator step in a thread pool to avoid blocking the event loop.
+                has_event, payload = await asyncio.to_thread(_next_stream_item, gen)
+                if has_event:
+                    event = payload
+                    if event.type == "answer":
+                        answer_emitted = True
                     event_data = format_stream_event(event)
                     yield json.dumps(event_data) + "\n"
                     # Give control back to the event loop to ensure data is flushed
                     await asyncio.sleep(0)
-            except StopIteration as e:
-                # Send final result marker
-                final_result = e.value
-                if final_result and final_result.get("answer"):
-                    yield json.dumps({
+
+                    continue
+
+                final_result = payload
+                report_bundle = final_result.get("report_bundle") if final_result else None
+                if final_result and final_result.get("answer") and not answer_emitted:
+                    answer_event = {
                         "type": "text",
                         "text": final_result["answer"],
                         "is_answer": True,
-                        "is_final": True
+                    }
+                    if not report_bundle:
+                        answer_event["is_final"] = True
+                    yield json.dumps(answer_event) + "\n"
+
+                if report_bundle:
+                    yield json.dumps({
+                        "type": "bundle_completed",
+                        "prediction": final_result.get("prediction"),
+                        "termination": final_result.get("termination", "unknown"),
+                        "report_bundle": report_bundle,
+                        "source_index": final_result.get("source_index"),
+                        "confidence": final_result.get("confidence"),
+                        "is_final": True,
                     }) + "\n"
+
+                break
             
         except Exception as e:
             yield json.dumps({
@@ -257,9 +290,13 @@ async def research_sync(request: ResearchRequest):
         return ResearchResponse(
             question=result.get("question", question),
             answer=result.get("answer"),
+            prediction=result.get("prediction"),
             termination=result.get("termination", "unknown"),
             rounds=result.get("rounds"),
             error=result.get("error"),
+            report_bundle=result.get("report_bundle"),
+            source_index=result.get("source_index"),
+            confidence=result.get("confidence"),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -360,8 +397,7 @@ if __name__ == "__main__":
     
     print(f"\n🔬 Starting DeepResearch API Server on {host}:{port}\n")
     
-    uvicorn.run(
-        "api_server:app",
+    uvicorn.run("inference.api_server:app",
         host=host,
         port=port,
         log_level="info",

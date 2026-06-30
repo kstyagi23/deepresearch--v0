@@ -2,13 +2,14 @@
 
 # =============================================================================
 # Cloud Inference Script for DeepResearch
-# This script runs inference using cloud APIs (OpenRouter, OpenAI, etc.)
-# No local vLLM servers required
+# Supported runtime: API-only via OpenAI-compatible endpoints.
+# Local model serving is deprecated and unsupported.
 # =============================================================================
 
 # Load environment variables from .env file
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="$SCRIPT_DIR/../.env"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENV_FILE="$REPO_ROOT/.env"
 
 if [ ! -f "$ENV_FILE" ]; then
     echo "Error: .env file not found at $ENV_FILE"
@@ -55,9 +56,9 @@ echo "  Temperature: ${TEMPERATURE:-0.6}"
 echo "  Rollout Count: ${ROLLOUT_COUNT:-3}"
 echo "========================================"
 
-cd "$SCRIPT_DIR"
+cd "$REPO_ROOT"
 
-python -u run_multi_react.py \
+python -u -m inference.run_multi_react \
     --dataset "$DATASET" \
     --output "$OUTPUT_PATH" \
     --max_workers ${MAX_WORKERS:-20} \

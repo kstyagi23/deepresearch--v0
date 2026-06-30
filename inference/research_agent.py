@@ -10,6 +10,8 @@ import time
 import random
 import asyncio
 import datetime
+import re
+from importlib import import_module
 from typing import Optional, List, Dict, Any, Generator, AsyncGenerator
 from dataclasses import dataclass, field
 from openai import OpenAI, APIError, APIConnectionError, APITimeoutError
@@ -19,13 +21,18 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-# Import tools
-from tool_file import FileParser
-from tool_scholar import Scholar
-from tool_python import PythonInterpreter
-from tool_search import Search
-from tool_visit import Visit
-from prompt import SYSTEM_PROMPT
+from .prompt import SYSTEM_PROMPT
+from .reporting.bundle_renderer import render_bundle_payload
+from .reporting.evidence_ledger import build_evidence_ledger
+from .reporting.models import ReportSection, ReportType
+from .reporting.prompts import (
+    ACTION_MEMO_PROMPT,
+    DOSSIER_PROMPT,
+    EXECUTIVE_BRIEF_PROMPT,
+    RISKS_MEMO_PROMPT,
+)
+from .reporting.query_profile import build_query_profile
+from .reporting.report_router import select_report_types
 
 # Configuration from environment
 CLOUD_API_KEY = os.getenv("MAIN_MODEL_API_KEY", "")
@@ -34,6 +41,54 @@ CLOUD_MODEL_NAME = os.getenv("MAIN_MODEL_NAME", "")
 TOKENIZER_MODEL_ID = os.getenv("TOKENIZER", "")
 MAX_LLM_CALLS = int(os.getenv("MAX_LLM_CALL_PER_RUN", 100))
 MAX_TIME_SECONDS = int(os.getenv("MAX_TIME_SECONDS", 9000))  # 150 minutes default
+
+TOOL_SPECS = {
+    "parse_file": ("inference.tool_file", "FileParser"),
+    "google_scholar": ("inference.tool_scholar", "Scholar"),
+    "visit": ("inference.tool_visit", "Visit"),
+    "search": ("inference.tool_search", "Search"),
+    "PythonInterpreter": ("inference.tool_python", "PythonInterpreter"),
+}
+
+REPORT_PROMPT_MAP = {
+    ReportType.EXECUTIVE_BRIEF: EXECUTIVE_BRIEF_PROMPT,
+    ReportType.RESEARCH_DOSSIER: DOSSIER_PROMPT,
+    ReportType.RISKS_MEMO: RISKS_MEMO_PROMPT,
+    ReportType.ACTION_MEMO: ACTION_MEMO_PROMPT,
+}
+INLINE_ANSWER_RE = re.compile(r"\s*<answer>.*?</answer>\s*", re.DOTALL)
+
+UNSUPPORTED_PARAMS_RE = re.compile(
+    r"does not support parameters:\s*\[(?P<params>[^\]]+)\]",
+    re.IGNORECASE,
+)
+
+
+def _load_tool_class(module_name: str, class_name: str) -> tuple[object | None, ImportError | None]:
+    try:
+        module = import_module(module_name)
+    except ImportError as exc:
+        return None, exc
+
+    return getattr(module, class_name), None
+
+
+def _load_tool_classes() -> dict[str, tuple[object | None, ImportError | None]]:
+    return {
+        tool_name: _load_tool_class(module_name, class_name)
+        for tool_name, (module_name, class_name) in TOOL_SPECS.items()
+    }
+
+
+class _UnavailableTool:
+    def __init__(self, name: str, error: Exception | None):
+        self.name = name
+        self._error = error
+
+    def call(self, *args, **kwargs):
+        raise RuntimeError(
+            f"Tool '{self.name}' is unavailable because optional runtime dependencies could not be imported."
+        ) from self._error
 
 
 @dataclass
@@ -78,14 +133,12 @@ class ResearchAgent:
         """Initialize the research agent."""
         self.config = config or ResearchConfig()
         self._tokenizer = None
+        tool_classes = _load_tool_classes()
         
         # Initialize tools
         self.tools = {
-            "parse_file": FileParser(),
-            "google_scholar": Scholar(),
-            "visit": Visit(),
-            "search": Search(),
-            "PythonInterpreter": PythonInterpreter(),
+            tool_name: self._build_tool(tool_name, *tool_classes[tool_name])
+            for tool_name in TOOL_SPECS
         }
         
         # Initialize OpenAI client
@@ -94,6 +147,20 @@ class ResearchAgent:
             base_url=CLOUD_BASE_URL,
             timeout=self.config.timeout,
         )
+
+    def _build_tool(
+        self,
+        tool_name: str,
+        tool_cls: object | None,
+        import_error: ImportError | None,
+    ):
+        if tool_cls is None:
+            return _UnavailableTool(tool_name, import_error)
+
+        try:
+            return tool_cls()
+        except Exception as exc:
+            return _UnavailableTool(tool_name, exc)
     
     @property
     def tokenizer(self):
@@ -104,42 +171,133 @@ class ResearchAgent:
     
     def _today_date(self) -> str:
         return datetime.date.today().strftime("%Y-%m-%d")
+
+    def _system_prompt(self) -> str:
+        return SYSTEM_PROMPT + self._today_date()
+
+    def _select_report_prompt(self, report_type: ReportType) -> str | None:
+        return REPORT_PROMPT_MAP.get(report_type)
+
+    def _sanitize_assistant_content(self, content: str, has_tool_call: bool) -> str:
+        if has_tool_call and "<answer>" in content and "</answer>" in content:
+            sanitized = INLINE_ANSWER_RE.sub("\n", content).strip()
+            if sanitized:
+                return sanitized
+        return content.strip()
+
+    def _build_report_section(
+        self,
+        report_type: ReportType,
+        answer: str,
+        source_ids: List[str],
+    ) -> ReportSection:
+        report_prompt = self._select_report_prompt(report_type)
+        report_body = answer
+
+        if report_prompt:
+            # Keep the current bundle body stable until report-specific synthesis is added.
+            report_body = answer
+
+        return ReportSection(
+            report_type=report_type,
+            title=report_type.value.replace("_", " ").title(),
+            summary=answer[:160],
+            body_markdown=report_body,
+            source_ids=source_ids,
+        )
+
+    def _build_report_bundle(
+        self,
+        question: str,
+        messages: List[Dict],
+        answer: str,
+        termination: str,
+    ) -> Dict[str, Any]:
+        profile = build_query_profile(question)
+        ledger = build_evidence_ledger(question, messages)
+        report_types = select_report_types(profile)
+        reports = [
+            self._build_report_section(
+                report_type,
+                answer,
+                [source.source_id for source in ledger.sources],
+            )
+            for report_type in report_types
+        ]
+        return render_bundle_payload(profile, ledger, reports, termination)
     
     def _count_tokens(self, messages: List[Dict]) -> int:
         """Count tokens in messages."""
         full_prompt = self.tokenizer.apply_chat_template(messages, tokenize=False)
         tokens = self.tokenizer(full_prompt, return_tensors="pt")
         return len(tokens["input_ids"][0])
+
+    def _extract_unsupported_params(self, error: Exception) -> set[str]:
+        match = UNSUPPORTED_PARAMS_RE.search(str(error))
+        if not match:
+            return set()
+
+        raw_params = match.group("params")
+        return {
+            param.strip().strip("'\"")
+            for param in raw_params.split(",")
+            if param.strip()
+        }
+
+    def _build_completion_kwargs(self, messages: List[Dict], disabled_params: set[str]) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "model": CLOUD_MODEL_NAME,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "max_tokens": self.config.max_tokens,
+        }
+
+        if "stop" not in disabled_params:
+            kwargs["stop"] = ["\n<tool_response>", "<tool_response>"]
+        if "presence_penalty" not in disabled_params:
+            kwargs["presence_penalty"] = self.config.presence_penalty
+
+        return kwargs
     
     def _call_llm(self, messages: List[Dict], max_tries: int = 10) -> str:
         """Call the LLM with retry logic."""
         base_sleep_time = 1
+        disabled_params: set[str] = set()
+        attempt = 0
         
-        for attempt in range(max_tries):
+        while attempt < max_tries:
+            attempt += 1
             try:
                 response = self.client.chat.completions.create(
-                    model=CLOUD_MODEL_NAME,
-                    messages=messages,
-                    stop=["\n<tool_response>", "<tool_response>"],
-                    temperature=self.config.temperature,
-                    top_p=self.config.top_p,
-                    max_tokens=self.config.max_tokens,
-                    presence_penalty=self.config.presence_penalty,
+                    **self._build_completion_kwargs(messages, disabled_params)
                 )
                 content = response.choices[0].message.content
                 
                 if content and content.strip():
                     return content.strip()
-                    
+                
             except (APIError, APIConnectionError, APITimeoutError) as e:
-                if attempt == max_tries - 1:
+                unsupported_params = self._extract_unsupported_params(e)
+                if unsupported_params and not unsupported_params.issubset(disabled_params):
+                    disabled_params.update(unsupported_params)
+                    attempt -= 1
+                    continue
+
+                if attempt == max_tries:
                     raise
-                    
+                
             except Exception as e:
-                if attempt == max_tries - 1:
+                unsupported_params = self._extract_unsupported_params(e)
+                if unsupported_params and not unsupported_params.issubset(disabled_params):
+                    disabled_params.update(unsupported_params)
+                    attempt -= 1
+                    continue
+
+                if attempt == max_tries:
                     raise
             
-            if attempt < max_tries - 1:
+            if attempt < max_tries:
                 sleep_time = min(base_sleep_time * (2 ** attempt) + random.uniform(0, 1), 30)
                 time.sleep(sleep_time)
         
@@ -187,7 +345,7 @@ class ResearchAgent:
             Final result dictionary
         """
         start_time = time.time()
-        system_prompt = SYSTEM_PROMPT + self._today_date()
+        system_prompt = self._system_prompt()
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": question}
@@ -235,8 +393,14 @@ class ResearchAgent:
             # Clean content
             if '<tool_response>' in content:
                 content = content[:content.find('<tool_response>')]
-            
-            messages.append({"role": "assistant", "content": content.strip()})
+            has_tool_call = '<tool_call>' in content and '</tool_call>' in content
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": self._sanitize_assistant_content(content, has_tool_call),
+                }
+            )
             
             # Emit thinking if present
             if '<think>' in content and '</think>' in content:
@@ -244,7 +408,7 @@ class ResearchAgent:
                 yield ResearchEvent(type="thinking", content=thinking.strip(), round=round_num)
             
             # Check for tool calls
-            if '<tool_call>' in content and '</tool_call>' in content:
+            if has_tool_call:
                 tool_call_str = content.split('<tool_call>')[1].split('</tool_call>')[0]
                 
                 yield ResearchEvent(
@@ -265,17 +429,25 @@ class ResearchAgent:
                 messages.append({"role": "user", "content": tool_response})
             
             # Check for final answer
-            if '<answer>' in content and '</answer>' in content:
-                answer = content.split('<answer>')[1].split('</answer>')[0]
-                yield ResearchEvent(type="answer", content=answer.strip(), round=round_num)
-                
-                return {
-                    "question": question,
-                    "answer": answer.strip(),
-                    "messages": messages,
-                    "termination": "completed",
-                    "rounds": round_num
-                }
+            if not has_tool_call and '<answer>' in content and '</answer>' in content:
+                answer = content.split('<answer>')[1].split('</answer>')[0].strip()
+                yield ResearchEvent(type="answer", content=answer, round=round_num)
+
+                bundle_payload = self._build_report_bundle(
+                    question,
+                    messages,
+                    answer,
+                    "completed",
+                )
+                bundle_payload.update(
+                    {
+                        "question": question,
+                        "answer": answer,
+                        "messages": messages,
+                        "rounds": round_num,
+                    }
+                )
+                return bundle_payload
             
             # Check token limit
             token_count = self._count_tokens(messages)
@@ -297,16 +469,24 @@ class ResearchAgent:
                     messages.append({"role": "assistant", "content": content.strip()})
                     
                     if '<answer>' in content and '</answer>' in content:
-                        answer = content.split('<answer>')[1].split('</answer>')[0]
-                        yield ResearchEvent(type="answer", content=answer.strip(), round=round_num)
-                        
-                        return {
-                            "question": question,
-                            "answer": answer.strip(),
-                            "messages": messages,
-                            "termination": "context_limit",
-                            "rounds": round_num
-                        }
+                        answer = content.split('<answer>')[1].split('</answer>')[0].strip()
+                        yield ResearchEvent(type="answer", content=answer, round=round_num)
+
+                        bundle_payload = self._build_report_bundle(
+                            question,
+                            messages,
+                            answer,
+                            "context_limit",
+                        )
+                        bundle_payload.update(
+                            {
+                                "question": question,
+                                "answer": answer,
+                                "messages": messages,
+                                "rounds": round_num,
+                            }
+                        )
+                        return bundle_payload
                 except Exception as e:
                     pass
                 
@@ -338,20 +518,12 @@ class ResearchAgent:
         Returns:
             Dictionary with question, answer, messages, and metadata
         """
-        result = None
-        for event in self.research_stream(question):
-            # The generator returns the final result
-            pass
-        
-        # Get the return value from the generator
         gen = self.research_stream(question)
         try:
             while True:
                 next(gen)
-        except StopIteration as e:
-            result = e.value
-        
-        return result
+        except StopIteration as stop:
+            return stop.value
     
     async def research_async(self, question: str) -> Dict[str, Any]:
         """Async version of research."""

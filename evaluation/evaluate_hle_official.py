@@ -18,6 +18,34 @@ MAX_WORKERS = 20
 API_KEY= os.getenv("API_KEY","")
 BASE_URL=os.getenv("BASE_URL","")
 
+
+def get_primary_report_text(item):
+    bundle = item.get("report_bundle") or {}
+    primary_report_type = bundle.get("primary_report_type")
+    reports = bundle.get("reports") or []
+
+    primary_bodies = [
+        (report.get("body_markdown") or "").strip()
+        for report in reports
+        if report.get("type") == primary_report_type and (report.get("body_markdown") or "").strip()
+    ]
+    if len(primary_bodies) == 1:
+        return primary_bodies[0]
+
+    return ""
+
+
+def get_prediction_text(item):
+    prediction = item.get("prediction")
+    if isinstance(prediction, str) and prediction.strip():
+        return prediction.strip()
+
+    primary_report_text = get_primary_report_text(item)
+    if primary_report_text:
+        return primary_report_text
+
+    return ""
+
 def load_jsonl(fp):
     with open(fp, encoding='utf-8') as f:
         return [json.loads(line) for line in f if line.strip()]
@@ -105,9 +133,9 @@ def extract_response(messages):
 
 def process_item(item, tokenizer):
     
-    success_flag=1
+    response = get_prediction_text(item)
+    success_flag = 1 if response else 0
     
-    response=item['prediction']
     question, correct_answer = item['question'], item['answer']
     token_usage = item.get('usage', '')
     tool_usage = Counter()

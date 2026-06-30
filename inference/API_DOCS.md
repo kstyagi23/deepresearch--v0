@@ -1,30 +1,50 @@
 # DeepResearch API Documentation
 
-A FastAPI-based REST API for conducting deep information-seeking research using AI agents.
+DeepResearch exposes a FastAPI service for an API-only runtime. Local model serving and local runner flows are deprecated and unsupported in this repository.
 
 ---
 
 ## Quick Start
 
-### 1. Configure Environment
+### 1. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+pip install -r requirements-dev.txt
+```
+
+### 2. Configure Environment
 
 ```bash
 cp .env.example .env
-# Edit .env with your API keys:
-# - MAIN_MODEL_API_KEY
-# - MAIN_MODEL_BASE_URL
-# - MAIN_MODEL_NAME
-# - TOKENIZER
 ```
 
-### 2. Start the Server
+Set at least the following values in `.env`:
 
-```powershell
-cd inference
-python api_server.py
+- `MAIN_MODEL_API_KEY`
+- `MAIN_MODEL_BASE_URL`
+- `MAIN_MODEL_NAME`
+- `TOKENIZER`
+
+### 3. Start the Server
+
+Run from the repository root:
+
+```bash
+python -m inference.api_server
 ```
 
-Server runs at `http://localhost:8000`
+The default server address is `http://localhost:12123`.
+
+### 4. Batch Entry Point
+
+For offline runs, use the supported batch wrapper:
+
+```bash
+bash inference/run_cloud_infer.sh
+```
+
+That wrapper executes `python -m inference.run_multi_react`.
 
 ---
 
@@ -70,15 +90,15 @@ Conducts deep research with streaming responses.
 
 **Response:** Streaming newline-delimited JSON (`application/x-ndjson`)
 
-Each line is a JSON object:
+Each line is a JSON object. Normal status/tool output is streamed first, followed by a final `bundle_completed` event when bundle data is available. The bundle is currently route-aware, but each emitted report section still reuses the same answer text for `body_markdown`, and `summary` is just an excerpt of that answer.
 
 ```json
 {"type": "text", "text": "[Status] Starting research..."}
-{"type": "text", "text": "Let me search for information..."}
-{"type": "tool", "tool": "search", "args": {"query": ["quantum computing breakthroughs 2024"]}}
+{"type": "tool", "tool": "search", "args": {"query": ["What is CRISPR?"]}}
 {"type": "text", "text": "[Tool Result] Found 10 results..."}
-{"type": "tool", "tool": "visit", "link": "https://example.com/article", "args": {"url": "...", "goal": "..."}}
-{"type": "text", "text": "Based on my research...", "is_answer": true}
+{"type": "tool", "tool": "visit", "link": "https://example.com/article", "args": {"url": "https://example.com/article", "goal": "Gather supporting context"}}
+{"type": "text", "text": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "is_answer": true}
+{"type": "bundle_completed", "prediction": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "termination": "completed", "report_bundle": {"primary_report_type": "primary_analyst", "reports": [{"type": "primary_analyst", "title": "Primary Analyst", "summary": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "body_markdown": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "source_ids": ["src_1"]}, {"type": "executive_brief", "title": "Executive Brief", "summary": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "body_markdown": "CRISPR is a gene-editing system that lets researchers target and modify DNA.", "source_ids": ["src_1"]}]}, "source_index": [{"source_id": "src_1", "title": "Example source", "locator": "https://example.com/article", "source_type": "web"}], "confidence": "moderate", "is_final": true}
 ```
 
 ---
@@ -97,11 +117,50 @@ Same request format, but waits for complete result.
 {
   "question": "Your question",
   "answer": "The complete answer",
+  "prediction": "The complete answer",
   "termination": "completed",
   "rounds": 5,
-  "error": null
+  "error": null,
+  "report_bundle": {
+    "primary_report_type": "primary_analyst",
+    "reports": [
+      {
+        "type": "primary_analyst",
+        "title": "Primary Analyst",
+        "summary": "The complete answer",
+        "body_markdown": "The complete answer",
+        "source_ids": ["src_1"]
+      },
+      {
+        "type": "executive_brief",
+        "title": "Executive Brief",
+        "summary": "The complete answer",
+        "body_markdown": "The complete answer",
+        "source_ids": ["src_1"]
+      }
+    ]
+  },
+  "source_index": [
+    {
+      "source_id": "src_1",
+      "title": "Example source",
+      "locator": "https://example.com/article",
+      "source_type": "web"
+    }
+  ],
+  "confidence": "moderate"
 }
 ```
+
+`prediction` remains the backward-compatible plain-text answer for evaluators and other existing batch consumers. When exactly one primary report is present, it matches the `body_markdown` of the report whose `type` equals `report_bundle.primary_report_type`.
+
+Current implementation note: report routing determines which report types appear, but the emitted sections are not yet independently synthesized. Today each report entry reuses the same answer-derived text, with `summary` set to the first 160 characters of the answer.
+
+Current router behavior:
+
+- Simple questions: `primary_analyst`, `executive_brief`
+- More complex questions: plus `research_dossier`, `source_appendix`
+- Decision-oriented questions: plus `action_memo`
 
 ---
 
@@ -129,6 +188,47 @@ Same request format, but waits for complete result.
 }
 ```
 
+### Bundle Completion Events
+
+The final machine-readable event in a successful bundle-aware stream is:
+
+```json
+{
+  "type": "bundle_completed",
+  "prediction": "The plain-text primary answer",
+  "report_bundle": {
+    "primary_report_type": "primary_analyst",
+    "reports": [
+      {
+        "type": "primary_analyst",
+        "title": "Primary Analyst",
+        "summary": "The plain-text primary answer",
+        "body_markdown": "The plain-text primary answer",
+        "source_ids": ["src_1"]
+      },
+      {
+        "type": "executive_brief",
+        "title": "Executive Brief",
+        "summary": "The plain-text primary answer",
+        "body_markdown": "The plain-text primary answer",
+        "source_ids": ["src_1"]
+      }
+    ]
+  },
+  "source_index": [
+    {
+      "source_id": "src_1",
+      "title": "Example source",
+      "locator": "https://example.com/article",
+      "source_type": "web"
+    }
+  ],
+  "confidence": "moderate"
+}
+```
+
+This event is only emitted when the run produced a `report_bundle`. If the answer was already streamed with `is_answer: true`, the API does not send a duplicate final answer line before `bundle_completed`. The final bundle event carries `termination` and `is_final: true` so stream consumers can treat it as the terminal machine-readable payload.
+
 **Available Tools:**
 
 | Tool                | Description                   |
@@ -146,7 +246,15 @@ Same request format, but waits for complete result.
 ### cURL
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/research \
+curl -X POST http://localhost:12123/api/v1/research \
+  -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "What is CRISPR?"}]}'
+```
+
+Sync example:
+
+```bash
+curl -X POST http://localhost:12123/api/v1/research/sync \
   -H "Content-Type: application/json" \
   -d '{"messages": [{"role": "user", "content": "What is CRISPR?"}]}'
 ```
@@ -158,7 +266,7 @@ import requests
 import json
 
 response = requests.post(
-    "http://localhost:8000/api/v1/research",
+    "http://localhost:12123/api/v1/research",
     json={"messages": [{"role": "user", "content": "Explain quantum computing"}]},
     stream=True
 )
@@ -170,12 +278,32 @@ for line in response.iter_lines():
             print(event["text"])
         elif event["type"] == "tool":
             print(f"[Using {event['tool']}]")
+        elif event["type"] == "bundle_completed":
+            print(event["report_bundle"]["primary_report_type"])
+            print(event["confidence"])
+```
+
+Sync response handling:
+
+```python
+import requests
+
+response = requests.post(
+    "http://localhost:12123/api/v1/research/sync",
+    json={"messages": [{"role": "user", "content": "Explain quantum computing"}]},
+)
+response.raise_for_status()
+
+payload = response.json()
+print(payload["prediction"])
+for report in payload["report_bundle"]["reports"]:
+    print(report["type"], report["title"])
 ```
 
 ### JavaScript
 
 ```javascript
-const response = await fetch("http://localhost:8000/api/v1/research", {
+const response = await fetch("http://localhost:12123/api/v1/research", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
@@ -194,7 +322,11 @@ while (true) {
   for (const line of lines) {
     if (line.trim()) {
       const event = JSON.parse(line);
-      console.log(event);
+      if (event.type === "bundle_completed") {
+        console.log(event.report_bundle.primary_report_type);
+      } else {
+        console.log(event);
+      }
     }
   }
 }
@@ -207,13 +339,14 @@ while (true) {
 Use the `ResearchAgent` class directly:
 
 ```python
-from research_agent import ResearchAgent
+from inference.research_agent import ResearchAgent
 
 agent = ResearchAgent()
 
 # Simple usage
 result = agent.research("What are black holes?")
-print(result["answer"])
+print(result["prediction"])
+print(result["report_bundle"]["primary_report_type"])
 
 # Streaming
 for event in agent.research_stream("Explain DNA"):
@@ -233,5 +366,5 @@ Environment variables in `.env`:
 | `MAIN_MODEL_NAME`      | Model name/ID                  |
 | `TOKENIZER`            | HuggingFace tokenizer ID       |
 | `MAX_LLM_CALL_PER_RUN` | Max LLM calls (default: 100)   |
-| `PORT`                 | Server port (default: 8000)    |
+| `PORT`                 | Server port (default: 12123)   |
 | `HOST`                 | Server host (default: 0.0.0.0) |
